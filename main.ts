@@ -20,6 +20,8 @@ const histories = new Map<string, History>();
 const peaks = new Map<string, number>();
 const EPS = 1e-12;
 const TRAILING_STOP = 0.97;
+const EMA_BREAKDOWN_DISCOUNT = 0.99; // close must fall 1% under EMA16
+const EMA_BREAKDOWN_RETURN3 = -0.012; // and 3-bar momentum confirms
 const REBALANCE_BARS = 5;
 const MIN_HISTORY = 20;
 const HISTORY_LIMIT = 96;
@@ -110,6 +112,7 @@ function signal(symbol: string, history: History): Signal | null {
   // Cap the dimensionless return term so a tiny denominator cannot dominate.
   const normalized = Math.max(-4, Math.min(4, return6 / (vol + EPS)));
   const score = strength * 1.6 + location * 0.9 + 2 * normalized;
+  if (!Number.isFinite(score)) return null;
   return {
     symbol, close, ema16, vol, location, strength,
     return3: logReturn(closes, 3), score,
@@ -175,7 +178,7 @@ function emergencySells(state: BarsState, signals: Map<string, Signal>, fresh: S
     peaks.set(symbol, peak);
     if (!fresh.has(symbol)) continue;
     const s = signals.get(symbol);
-    const brokenTrend = s && close < s.ema16 * 0.99 && s.return3 < -0.012;
+    const brokenTrend = !!s && close < s.ema16 * EMA_BREAKDOWN_DISCOUNT && s.return3 < EMA_BREAKDOWN_RETURN3;
     if (close < peak * TRAILING_STOP || brokenTrend) {
       result.push({ side: 'sell', symbol, qty: position.qty, max_slippage_bps: 700 });
     }
@@ -232,7 +235,11 @@ function buys(state: BarsState, desired: Map<string, bigint>, fresh: Set<string>
     const room = state.weightRoom(symbol);
     if (amount > room) amount = room;
     if (amount > cash) amount = cash;
-    if (amount < minimum || amount <= 0n) continue;
+    // Below min notional or thin weightRoom/cash: skip, no order is better than dust.
+    // Never spend > 90% of cash, leaving fee/slippage buffer.
+    const maxCashSpend = cash * 90n / 100n;
+    if (amount > maxCashSpend) amount = maxCashSpend;
+    if (amount < minimum) continue;
     amount = safeImpactSize(state, symbol, amount, minimum);
     if (amount < minimum || amount <= 0n) continue;
     orders.push({ side: 'buy', symbol, notional_quote_units: amount, max_slippage_bps: 500 });
